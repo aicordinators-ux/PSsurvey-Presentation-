@@ -51,6 +51,7 @@
         * { box-sizing: border-box; margin: 0; padding: 0; }
 
         html { -webkit-text-size-adjust: 100%; }
+        html, body { overscroll-behavior-y: contain; }
 
         body {
             font-family: var(--font);
@@ -998,7 +999,7 @@
 
         // تحميل البيانات عند بدء التشغيل
         window.addEventListener('load', function() {
-            loadSheetData();
+            loadSheetData().finally(checkDraft);
         });
 
         // إعادة تحميل البيانات عند النقر على زر إعادة المحاولة
@@ -1207,7 +1208,7 @@
                 const dataUrl = await fileToDataURL(file);
                 const resized = await resizeDataUrl(dataUrl, MAX_WIDTH, 0.8);
                 slides[currentIndex].images[pendingIdx] = resized;
-                hasUnsavedChanges = true;
+                markDirty();
                 renderCurrentSlide();
                 hideLoading();
                 showToast('تم إضافة الصورة بنجاح', 'success');
@@ -1361,7 +1362,7 @@
             });
             
             currentIndex = slides.length - 1;
-            hasUnsavedChanges = true;
+            markDirty();
             renderCurrentSlide();
             showToast('تم إضافة سلايد جديد للعميل الحالي', 'success');
         });
@@ -1434,7 +1435,7 @@
                 });
                 
                 currentIndex = slides.length - 1;
-                hasUnsavedChanges = true;
+                markDirty();
                 renderCurrentSlide();
                 
                 document.body.removeChild(modal);
@@ -1491,7 +1492,7 @@
                 }];
                 currentIndex = 0;
                 clearCustomerData();
-                hasUnsavedChanges = false;
+                hasUnsavedChanges = false; clearDraft();
                 renderCurrentSlide();
                 document.body.removeChild(modal);
                 showToast('تم حذف جميع السلايدات', 'success');
@@ -1506,6 +1507,7 @@
 
         // دالة التصدير المعدلة
         document.getElementById('exportBtn').addEventListener('click', async () => {
+            saveCurrentCustomerDataToSlide();
             const hasImages = slides.some(slide => slide.images.some(img => img !== null));
             if (!hasImages) {
                 showToast('يرجى إضافة صورة واحدة على الأقل', 'error');
@@ -1734,7 +1736,7 @@
                     try {
                         showLoading('جاري حفظ الملف...');
                         await pptx.writeFile({ fileName: `${fileName}.pptx` });
-                        hasUnsavedChanges = false;
+                        hasUnsavedChanges = false; clearDraft();
                         hideLoading();
                         showToast('تم إنشاء العرض التقديمي بنجاح', 'success');
                     } catch (saveError) {
@@ -1752,7 +1754,7 @@
                         try {
                             showLoading('جاري حفظ الملف...');
                             await pptx.writeFile({ fileName: `${fileName}.pptx` });
-                            hasUnsavedChanges = false;
+                            hasUnsavedChanges = false; clearDraft();
                             hideLoading();
                             showToast('تم إنشاء العرض التقديمي بنجاح', 'success');
                         } catch (saveError) {
@@ -1782,11 +1784,100 @@
             loadSheetData();
         });
 
-        // التحذير عند محاولة تحديث الصفحة أو إغلاقها
+        // ---------- حفظ تلقائي (مسودة) + تحذير قبل الريفريش ----------
+        const DRAFT_DB = 'presentation-draft', DRAFT_STORE = 'draft', DRAFT_KEY = 'current';
+        let draftTimer = null;
+
+        function draftDB() {
+            return new Promise((resolve, reject) => {
+                const req = indexedDB.open(DRAFT_DB, 1);
+                req.onupgradeneeded = () => req.result.createObjectStore(DRAFT_STORE);
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => reject(req.error);
+            });
+        }
+        async function draftOp(mode, fn) {
+            const db = await draftDB();
+            return new Promise((resolve, reject) => {
+                const tx = db.transaction(DRAFT_STORE, mode);
+                const r = fn(tx.objectStore(DRAFT_STORE));
+                tx.oncomplete = () => { db.close(); resolve(r && r.result); };
+                tx.onerror = () => { db.close(); reject(tx.error); };
+            });
+        }
+        function slidesHaveWork() {
+            return slides.some(s => s.images.some(i => i) || s.customerData.merchCode || s.customerData.notes);
+        }
+        async function saveDraft() {
+            try {
+                if (!slidesHaveWork()) { await draftOp('readwrite', st => st.delete(DRAFT_KEY)); return; }
+                saveCurrentCustomerDataToSlide();
+                await draftOp('readwrite', st => st.put({ slides, currentIndex, savedAt: Date.now() }, DRAFT_KEY));
+            } catch (e) { console.warn('تعذر حفظ المسودة', e); }
+        }
+        function markDirty() {
+            hasUnsavedChanges = true;
+            clearTimeout(draftTimer);
+            draftTimer = setTimeout(saveDraft, 400);
+        }
+        function clearDraft() {
+            clearTimeout(draftTimer);
+            try { draftOp('readwrite', st => st.delete(DRAFT_KEY)).catch(() => {}); } catch (e) {}
+        }
+        async function checkDraft() {
+            let draft;
+            try { draft = await draftOp('readonly', st => st.get(DRAFT_KEY)); } catch (e) { return; }
+            if (!draft || !Array.isArray(draft.slides) || !draft.slides.length) return;
+            const had = draft.slides.some(s => s.images.some(i => i) || s.customerData.merchCode || s.customerData.notes);
+            if (!had) return;
+            const imgs = draft.slides.reduce((n, s) => n + s.images.filter(Boolean).length, 0);
+            const modal = document.createElement('div');
+            modal.className = 'modal';
+            modal.innerHTML = `
+                <div class="modal-content">
+                    <h3 class="modal-title">يوجد عمل غير مُصدَّر</h3>
+                    <p>تم العثور على ${draft.slides.length} سلايد و${imgs} صورة من الجلسة السابقة لم يتم تصديرها. هل تريد استرجاعها؟</p>
+                    <div class="modal-buttons">
+                        <button id="restoreDraftBtn" class="btn-primary">استرجاع</button>
+                        <button id="discardDraftBtn" class="btn-outline">ابدأ من جديد</button>
+                    </div>
+                </div>`;
+            document.body.appendChild(modal);
+            modal.querySelector('#restoreDraftBtn').addEventListener('click', () => {
+                slides = draft.slides;
+                currentIndex = Math.min(draft.currentIndex || 0, slides.length - 1);
+                document.body.removeChild(modal);
+                renderCurrentSlide();
+                loadCustomerDataFromSlide();
+                hasUnsavedChanges = true;
+                showToast('تم استرجاع العمل السابق', 'success');
+            });
+            modal.querySelector('#discardDraftBtn').addEventListener('click', () => {
+                clearDraft();
+                document.body.removeChild(modal);
+            });
+        }
+
+        // أي تعديل في الملاحظات أو الكود يتحفظ في السلايد ويعتبر تغيير غير مُصدَّر
+        ['notes', 'merchCode'].forEach(id => {
+            document.getElementById(id).addEventListener('input', () => {
+                saveCurrentCustomerDataToSlide();
+                if (slidesHaveWork()) markDirty();
+            });
+        });
+
+        // حفظ فوري لما الصفحة تتخبى (موبايل) أو تتقفل
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'hidden' && hasUnsavedChanges) saveDraft();
+        });
+
+        // التحذير عند محاولة تحديث الصفحة أو إغلاقها قبل التصدير
         window.addEventListener('beforeunload', function (e) {
             if (hasUnsavedChanges) {
+                saveDraft();
                 e.preventDefault();
-                e.returnValue = 'سيتم مسح كل البيانات المدخلة';
+                e.returnValue = 'لم يتم تصدير العرض بعد، سيتم فقدان التعديلات. هل تريد المغادرة؟';
+                return e.returnValue;
             }
         });
 
